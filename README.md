@@ -1,377 +1,116 @@
-# TransLSTM Stock Price Prediction System
+# dropout
 
-A sophisticated machine learning system using a hybrid Transformer-LSTM architecture to predict next-day log returns for stocks and ETFs. The system includes data collection, processing, model training, and a real-time dashboard for monitoring experiments.
+This was an overly ambitious personal project. I wanted a trading indicator, and I tried to get there by
+training a Transformer-LSTM to predict tomorrow's return for SPY (the S&P 500 ETF) from the last 90 trading days of about 120
+stocks and ETFs. It didn't work. The best run I recorded did worse than a model that always predicts zero.
+I've archived it and kept the code as a record of the attempt. The price data isn't included, so it won't
+run from a fresh clone unless you bring your own.
 
-## 🎯 Project Overview
+## What it predicts
 
-This project predicts **next-day log returns** (not absolute prices) for financial instruments based on 90-day historical sequences. The model is optimized for:
+The target is SPY's next-day log return, `log(adj_close[t+1] / adj_close[t])`. Every other ticker is only
+an input. Each example is a 90-day window of one merged daily table with 27 columns per ticker (open, high,
+low, close, adjusted close, volume and 21 technical indicators), 3,240 columns in all, plus a 0/1 mask that
+marks which values were missing. The model sees the features and the mask side by side, so a full input is
+90 × 6,480.
 
-- **Target Scale:** ~0.014 (typical log return magnitude)
-- **Prediction Horizon:** Next trading day
-- **Input Features:** 6,480 features (3,240 raw + 3,240 masks)
-- **Sequence Length:** 90 timesteps
+## Result
 
-## 📊 Project Structure
+These numbers are from my last training run (`trainingv2`, 100 epochs, about 26 minutes). The run's files
+aren't in the repo, so they're notes rather than something you can reproduce here.
+
+| | Model | Baseline |
+|---|---|---|
+| Validation MAE | 0.1305 | 0.0082 (always predict 0) |
+| Directional accuracy | 48.92% | 50% (coin flip) |
+| Pearson correlation | 0.0185 | 0 |
+
+Training loss ended at 0.0084, close to the 0.0082 you'd get on validation by predicting zero, so even the
+live weights probably hadn't learned much. Validation, scored with the averaged weights described below, was about 16 times worse
+than predicting zero. Reading the code again later, these are the things I'd check first:
+
+- Validation, the best checkpoint and early stopping all use an exponential moving average of the weights
+  with decay 0.9999 (`src/model/train/trainer.py:222`). The average starts as a copy of the randomly
+  initialized model (`src/model/train/ema.py:19`), has no bias correction, and is updated once per batch.
+  With 868 training windows at batch size 32 that's 28 updates per epoch, about 2,800 over 100 epochs, and
+  0.9999^2800 ≈ 0.76. So roughly three quarters of every validated weight was still the random
+  initialization, which alone could explain the gap between training and validation loss.
+- Normalization writes -999 back into every missing slot, and the dataset passes it straight into the
+  input projection. The mask says which values are fake, but the -999s are still there.
+- The recorded run seems to have used a random 2,000 of the 3,240 features (`--feature-subsample 2000`).
+  Its parameter count, 22,278,401, only works out with 4,000 inputs; the full 6,480 gives 23,548,161.
+
+## Model
 
 ```
-dropoutv1/
-├── data/
-│   ├── raw/                              # Raw CSV files (117 stocks/ETFs)
-│   ├── processed/                        # Processed market data with indicators
-│   ├── sequences_full/                   # Full sequence data (1,277 sequences)
-│   └── normalized_sequences_70_15_15/    # Train/val/test split (70/15/15)
-│       ├── train/                        # 868 training sequences
-│       ├── val/                          # 186 validation sequences
-│       └── test/                         # 191 test sequences
-├── src/
-│   ├── backend/                          # FastAPI backend for dashboard
-│   │   └── app/
-│   │       ├── main.py                   # API entry point
-│   │       ├── routers/                  # API endpoints
-│   │       ├── schemas.py                # Pydantic models
-│   │       └── services/                 # Business logic
-│   ├── frontend/                         # React/TypeScript dashboard
-│   │   └── src/
-│   │       ├── App.tsx                   # Main dashboard component
-│   │       ├── components/               # UI components
-│   │       └── services/                 # API client
-│   ├── model/                            # ML model implementation
-│   │   ├── models/
-│   │   │   ├── translstm.py             # Transformer-LSTM architecture
-│   │   │   └── posenc.py                # Positional encoding
-│   │   ├── data/
-│   │   │   └── dataset_real.py          # PyTorch dataset loader
-│   │   ├── train/
-│   │   │   ├── trainer.py               # Training loop with AMP/EMA
-│   │   │   ├── metrics.py               # Evaluation metrics
-│   │   │   ├── ema.py                   # Exponential moving average
-│   │   │   ├── earlystop.py            # Early stopping
-│   │   │   ├── optim.py                 # Optimizer utilities
-│   │   │   └── sched.py                 # LR scheduler
-│   │   └── scripts/
-│   │       ├── train_with_dashboard.py  # Dashboard-integrated training
-│   │       ├── evaluate.py              # Model evaluation
-│   │       └── infer_after_close.py     # Inference script
-│   └── data_collection/                  # Data pipeline
-│       ├── fetch_stock_data.py          # Download stock data
-│       ├── data_processing/
-│       │   ├── add_technical_indicators.py
-│       │   ├── create_sequences.py
-│       │   └── normalize_and_split_with_cleanup.py
-├── experiments/
-│   └── v1/                               # Training run results
-│       ├── trainingv1/                   # Historical runs
-│       ├── trainingv2/                   # Latest full training (100 epochs)
-│       └── ...
-├── train_optimized_model.py              # Main training script
-├── process_data_for_training.py          # Data pipeline orchestrator
-└── README.md
+input  [B, 90, 2F]    features + missing-value masks (2F = 6,480 with every feature)
+  -> Linear to 512
+  -> sinusoidal positional encoding + dropout
+  -> Transformer encoder: 6 layers, 8 heads, GELU, post-norm
+  -> LSTM: 2 layers, 256 hidden
+  -> output at the last timestep that isn't padding
+  -> LayerNorm + Linear
+output [B]            predicted log return
 ```
 
-## 🚀 Quick Start
+A timestep counts as padding when more than half its values are missing. Training uses L1 loss, AdamW (lr
+3e-4, weight decay 1e-4, none on biases or LayerNorm), a cosine schedule with 10% warmup stepped per batch,
+gradient clipping at 0.5 and early stopping with patience 15. The attention padding mask is skipped on
+Apple Silicon (MPS), and `--amp` only does anything on CUDA. `--small-config` swaps in a much smaller model
+for ablations (d_model 128, 2 encoder layers, 1 LSTM layer, dropout 0.3).
 
-### 1. Setup Environment
+## Pipeline
+
+The script I used to download prices isn't in the repo. Everything after it expects one CSV per ticker in
+`data/raw/`, named after the ticker (e.g. `SPY.US.csv`), with `date, open, high, low, close,
+adjusted_close, volume` columns.
+
+1. `merge_market_data.py` aligns every CSV by date from 2000-01-01 on and fills gaps with -999.
+2. `add_technical_indicators.py` adds 21 indicators per ticker with the `ta` library: EMA 10/50/200, SMA
+   50/200, MACD (line, signal, histogram), VWAP, RSI, stochastic %K/%D, 10-day momentum, ATR, Bollinger
+   bands, MFI, Chaikin money flow and chandelier exits.
+3. `create_sequences_minimal.py` cuts a 90-day window every 5 days and saves each one as an `.npz` with the
+   data, mask and target.
+4. `normalize_and_split_with_cleanup.py` z-scores each column within each window, then splits the windows
+   chronologically 70/15/15 with an 18-window gap between splits, so training windows share no days with
+   validation windows.
+5. `train_optimized_model.py` trains and writes `best.pt`, `history.csv`, `eval_predictions.csv` and
+   `daily_metrics.csv` to `experiments/v1/trainingvN/`.
+
+## Dashboard
+
+`src/backend` (FastAPI) reads a finished run's CSVs from `experiments/`, and `src/frontend` (React, Vite,
+Recharts) plots the loss curves, predicted against actual returns, and daily metrics. It only shows a run
+after training ends. Most of the daily view is misleading, though. `daily_metrics.csv` puts the validation
+predictions on made-up trading dates starting 2024-01-02. The "benchmark" line is a random walk
+(`0.0005 + N(0, 0.01)` a day, `train_optimized_model.py:232`). "Cumulative return" is the running sum of
+predicted returns, and the 90-day Sharpe tile is computed from actual market returns, so it says nothing
+about the model.
+
+## Running it
+
+With your own CSVs in `data/raw/`:
 
 ```bash
-# Create and activate virtual environment
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
+python -m venv venv && source venv/bin/activate
+pip install -r requirements.txt -r src/backend/requirements.txt ta psutil scipy
 
-# Install dependencies
-pip install -r requirements.txt
-cd src/frontend && npm install && cd ../..
-```
-
-### 2. Process Data (if needed)
-
-```bash
-# Full data pipeline: fetch → process → create sequences → normalize & split
-python process_data_for_training.py
-```
-
-### 3. Train Model
-
-```bash
-# Full training with optimized parameters (100 epochs)
-python train_optimized_model.py
-
-# Quick test run (10 epochs)
-python train_optimized_model.py --epochs 10 --feature-subsample 1000
-
-# Small config for ablation testing
-python train_optimized_model.py --small-config --epochs 50
-```
-
-### 4. Launch Dashboard
-
-```bash
-# Terminal 1: Start backend API
-cd src/backend
-source ../../venv/bin/activate
-uvicorn app.main:app --reload --port 8000
-
-# Terminal 2: Start frontend
-cd src/frontend
-npm run dev
-
-# Access dashboard at: http://localhost:5173
-```
-
-## 🏗️ Model Architecture
-
-### TransLSTM Hybrid Architecture
-
-```
-Input [B, 90, 6480]
-    ↓
-Linear Projection [B, 90, 512]
-    ↓
-Positional Encoding + Dropout
-    ↓
-Transformer Encoder (6 layers, 8 heads)
-    ↓
-LSTM (2 layers, 256 hidden, unidirectional)
-    ↓
-Last Valid Timestep Selection (mask-aware)
-    ↓
-LayerNorm + Linear
-    ↓
-Output [B] (scalar log return prediction)
-```
-
-**Key Features:**
-
-- **Transformer Encoder:** Captures long-range dependencies and feature interactions
-- **LSTM Layers:** Models temporal dynamics and sequential patterns
-- **Mask-Aware:** Handles missing data via attention masking
-- **Positional Encoding:** Sinusoidal encoding for temporal awareness
-- **EMA:** Exponential moving average for stable predictions
-
-### Optimized Hyperparameters
-
-```python
-# Model Architecture
-d_model = 512              # Transformer dimension
-nhead = 8                  # Attention heads
-enc_layers = 6             # Transformer layers
-lstm_hidden = 256          # LSTM hidden size
-lstm_layers = 2            # LSTM layers
-dropout = 0.15             # Dropout rate
-
-# Training Configuration
-epochs = 100               # Training epochs
-batch_size = 32            # Batch size
-lr = 3e-4                  # Learning rate (optimized for target scale)
-weight_decay = 1e-4        # L2 regularization
-grad_clip = 0.5            # Gradient clipping
-ema_decay = 0.9999         # EMA decay rate
-patience = 15              # Early stopping patience
-
-# Loss Function
-loss = MAE (L1Loss)        # Better for small target values
-```
-
-## 📈 Training Results
-
-### Latest Training Run (trainingv2)
-
-- **Training Time:** 26.1 minutes (100 epochs)
-- **Model Parameters:** 22,278,401
-- **Best Validation Loss:** 0.1305 (MAE)
-- **Directional Accuracy:** 48.92%
-- **Training Loss:** 0.0084 (final)
-
-### Performance Metrics
-
-| Metric               | Value  | Baseline      |
-| -------------------- | ------ | ------------- |
-| Validation MAE       | 0.1304 | 0.0082 (zero) |
-| Directional Accuracy | 48.92% | 50% (random)  |
-| Pearson Correlation  | 0.0185 | 0.0           |
-| Spearman Correlation | 0.0249 | 0.0           |
-| Hit Rate (0.1%)      | 2.15%  | -             |
-
-**Note:** The model is still learning but requires further optimization to beat trivial baselines. The training infrastructure and data pipeline are fully functional.
-
-## 🔧 Advanced Usage
-
-### Custom Training Configuration
-
-```bash
-# Memory-efficient training with feature subsampling
-python train_optimized_model.py \
-    --epochs 100 \
-    --feature-subsample 2000 \
-    --batch-size 32 \
-    --lr 3e-4
-
-# Faster convergence with higher learning rate
-python train_optimized_model.py \
-    --epochs 50 \
-    --lr 1e-3 \
-    --patience 10
-
-# Small model for quick experiments
-python train_optimized_model.py \
-    --small-config \
-    --epochs 30 \
-    --feature-subsample 1000
-```
-
-### Available Command-Line Arguments
-
-```
---epochs              Number of training epochs (default: 100)
---batch-size          Batch size (default: 32)
---lr                  Learning rate (default: 3e-4)
---weight-decay        Weight decay (default: 1e-4)
---grad-clip           Gradient clipping (default: 0.5)
---d-model             Transformer dimension (default: 512)
---nhead               Attention heads (default: 8)
---enc-layers          Transformer layers (default: 6)
---lstm-hidden         LSTM hidden size (default: 256)
---lstm-layers         LSTM layers (default: 2)
---dropout             Dropout rate (default: 0.15)
---patience            Early stopping patience (default: 15)
---ema-decay           EMA decay rate (default: 0.9999)
---feature-subsample   Subsample features (e.g., 1000, 2000)
---small-config        Use small model config for ablation
---amp                 Enable automatic mixed precision
-```
-
-## 📊 Dashboard Features
-
-The web dashboard provides real-time monitoring of training experiments:
-
-- **Experiment List:** View all training runs with metadata
-- **Training Curves:** Interactive loss plots (train/val)
-- **Evaluation Predictions:** Scatter plots of predicted vs actual returns
-- **Daily Metrics:** Time series of cumulative returns and directional accuracy
-- **Summary KPIs:** Aggregated performance metrics
-
-## 🔍 Data Pipeline
-
-### 1. Data Collection
-
-```bash
-python src/data_collection/fetch_stock_data.py
-```
-
-- Fetches historical data for 117 stocks/ETFs
-- Saves to `data/raw/`
-
-### 2. Technical Indicators
-
-```bash
+python src/data_collection/data_processing/merge_market_data.py
 python src/data_collection/data_processing/add_technical_indicators.py
+python src/data_collection/data_processing/create_sequences_minimal.py \
+    --input data/processed/market_data_with_indicators.csv --output-dir data/sequences_full
+python src/data_collection/data_processing/normalize_and_split_with_cleanup.py \
+    --input-dir data/sequences_full --output-dir data/normalized_sequences_70_15_15
+python train_optimized_model.py --feature-subsample 2000     # --help lists every option
+
+# dashboard, in two terminals
+cd src/backend && uvicorn app.main:app --reload --port 8000
+cd src/frontend && npm install && npm run dev                # http://localhost:5173
 ```
 
-- Adds 36 technical indicators per stock
-- Saves to `data/processed/`
+`requirements.txt` also installs a few things nothing imports (yfinance, jupyter, seaborn, torchvision).
 
-### 3. Sequence Creation
-
-```bash
-python src/data_collection/data_processing/create_sequences.py
-```
-
-- Creates 90-day sequences with next-day targets
-- Saves to `data/sequences_full/`
-
-### 4. Normalization & Splitting
-
-```bash
-python src/data_collection/data_processing/normalize_and_split_with_cleanup.py
-```
-
-- Per-sequence z-score normalization
-- 70/15/15 train/val/test split
-- Saves to `data/normalized_sequences_70_15_15/`
-
-## 🧪 Testing
-
-```bash
-# Run all tests
-pytest
-
-# Run specific test file
-pytest src/model/tests/test_dataset_smoke.py
-
-# Run with coverage
-pytest --cov=src --cov-report=html
-```
-
-## 🐛 Troubleshooting
-
-### MPS Device Issues (Apple Silicon)
-
-The model automatically handles MPS compatibility by skipping attention masking on MPS devices.
-
-### Memory Issues
-
-Use feature subsampling to reduce memory usage:
-
-```bash
-python train_optimized_model.py --feature-subsample 1000
-```
-
-### Slow Training
-
-- Reduce batch size: `--batch-size 16`
-- Use feature subsampling: `--feature-subsample 2000`
-- Enable AMP: `--amp` (CUDA only)
-
-## 📝 Key Improvements & Fixes
-
-### Recent Optimizations (v2)
-
-1. **Fixed scheduler misconfiguration** - Learning rate now properly warms up and decays
-2. **Optimized hyperparameters** - Tuned for target scale (~0.014 log returns)
-3. **Added MAE loss** - Better for small target values than MSE
-4. **Fixed EMA evaluation** - Properly applies EMA weights during validation
-5. **Added baseline metrics** - Zero and mean baselines for sanity checking
-6. **MPS compatibility** - Works on Apple Silicon without CPU fallback
-7. **Enhanced logging** - Distribution statistics and baseline comparisons
-
-## 🎯 Future Improvements
-
-1. **Model Architecture:**
-
-   - Add attention mechanisms between Transformer and LSTM
-   - Experiment with different positional encodings
-   - Try multi-task learning (predict multiple horizons)
-
-2. **Data & Features:**
-
-   - Add sentiment analysis from news/social media
-   - Include macroeconomic indicators
-   - Experiment with different sequence lengths
-
-3. **Training:**
-
-   - Implement curriculum learning
-   - Add adversarial training for robustness
-   - Experiment with different loss functions (Huber, quantile)
-
-4. **Evaluation:**
-   - Add backtesting framework
-   - Implement walk-forward validation
-   - Calculate transaction costs and slippage
-
-## 📚 References
-
-- **Transformer Architecture:** "Attention Is All You Need" (Vaswani et al., 2017)
-- **LSTM:** "Long Short-Term Memory" (Hochreiter & Schmidhuber, 1997)
-- **Financial ML:** "Advances in Financial Machine Learning" (López de Prado, 2018)
-
-## 📄 License
-
-This project is licensed under the MIT License.
-
-## 🤝 Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-## 📧 Contact
-
-For questions or issues, please open an issue on GitHub.
+For tests, `pytest src/model/tests` runs the model's forward-pass checks, which pass. The dataset tests in
+the same folder exercise an older loader (`dataset_npz.py`) that training doesn't use, and 8 of them fail.
+The backend tests expect one specific local run (`run_1727820000000`), and the Vitest tests in
+`src/frontend` no longer match the components, so neither passes on a fresh clone.
