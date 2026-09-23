@@ -127,8 +127,8 @@ def normalize_sequence_individually(sequence: np.ndarray, mask: np.ndarray) -> n
 
 def merge_market_data():
     """Merge all market data CSV files into a single aligned dataset."""
-    # Setup absolute paths
-    base_dir = Path("/Users/alex/Personal Coding Projects/dropoutv1")
+    # Paths relative to the repo root (three levels up from this file)
+    base_dir = Path(__file__).resolve().parents[3]
     raw_dir = base_dir / "data/raw"
     processed_dir = base_dir / "data/processed"
     processed_dir.mkdir(parents=True, exist_ok=True)

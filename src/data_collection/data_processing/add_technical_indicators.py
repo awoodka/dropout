@@ -3,6 +3,7 @@ Script to add technical indicators to the merged market data using the ta librar
 """
 
 import os
+from pathlib import Path
 import pandas as pd
 import numpy as np
 import multiprocessing as mp
@@ -27,8 +28,8 @@ logger = logging.getLogger("technical_indicators")
 # Add this constant at the top
 PLACEHOLDER_VALUE = -999.0
 
-# Data directory
-DATA_DIR = "/Users/alex/Personal Coding Projects/dropoutv1/data/processed"
+# Data directory (repo root is three levels up from this file)
+DATA_DIR = str(Path(__file__).resolve().parents[3] / "data" / "processed")
 
 def get_valid_tickers(columns: List[str]) -> List[str]:
     """Extract valid tickers from column names."""

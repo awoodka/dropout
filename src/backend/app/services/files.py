@@ -14,7 +14,8 @@ from ..schemas import (
 )
 
 
-BASE_DIR = Path("/Users/alex/Personal Coding Projects/dropoutv1")
+# Repo root: src/backend/app/services/files.py -> parents[4]
+BASE_DIR = Path(__file__).resolve().parents[4]
 EXPERIMENTS_DIR = BASE_DIR / "experiments"
 
 
